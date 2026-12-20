@@ -1,0 +1,10 @@
+# Python cache
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Generated artifacts, logs, videos, and large trajectory datasets
+*.mp4
+*.npz
+*.csv
+trajectories/
