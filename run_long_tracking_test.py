@@ -1,29 +1,30 @@
 #!/usr/bin/env python3
 """
-天机 Marvin Pro (696) 完整 36.35s 双臂长轨迹实机跟踪测试脚本
+天机 Marvin Pro (696) 完整双臂长轨迹实机跟踪测试脚本。
 
 安全流程:
-1. 连接 6.6.7.190 -> 验证 UDP frame_serial 刷新 -> 双臂清错并核验
-2. 加载已在 MuJoCo 通过全 3636 帧零碰撞 & IK 校验的关节轨迹 long_traj_verified.npz
+1. 连接控制器 -> 验证 UDP frame_serial 刷新 -> 双臂清错并核验
+2. 加载已在 MuJoCo 通过零碰撞 & IK 校验的关节轨迹 long_traj_verified.npz
 3. 先以极低速 (vel=5%, acc=5%) 经安全过渡点平滑移动到轨迹起点 q_start，确认到位
-4. 对 3636 帧 100 Hz 轨迹做自适应限速平滑重采样（峰值关节速度严格 <= 15.0°/s，50 Hz 流式下发，带起止平滑加减速）
+4. 对 100 Hz 轨迹做自适应限速平滑重采样（峰值关节速度严格 <= 15.0°/s，50 Hz 流式下发，带起止平滑加减速）
 5. 切 vel/acc=15% 同步流式跟踪，实时监控状态/错误码/跟踪超差(>15°)，异常立即中止
 6. 结束或任何异常路径均在 finally 中对双臂下使能 (state=0) 并调用 release_robot()
 """
-import csv
+import argparse
 import math
 import os
-import sys
 import time
+
 import numpy as np
 
-SDK_ROOT = "/home/yf/yangfan/504/TJ_FX_ROBOT_CONTRL_SDK"
-sys.path.insert(0, SDK_ROOT)
-from SDK_PYTHON.fx_robot import Marvin_Robot, DCSS
-
-ROBOT_IP = "6.6.7.190"
-NPZ_PATH = "/home/yf/yangfan/504/test_tracking/long_traj_verified.npz"
-LOG_PATH = "/home/yf/yangfan/504/test_tracking/long_tracking_test_log.csv"
+from common import (
+    PROJECT_ROOT,
+    import_marvin_robot,
+    resolve_default_npz_path,
+    resolve_default_robot_ip,
+    resolve_sdk_root,
+    save_and_summarize_log,
+)
 
 # 过渡安全中间点（先平稳抬升并外展离开机身，再进入轨迹起点）
 SAFE_MID_A = [45.0, -35.0, -20.0, -70.0, -40.0, 0.0, 20.0]
@@ -38,36 +39,47 @@ RAMP_S = 1.5               # 起止各 1.5 秒平滑加减速
 MAX_TRACK_ERR_DEG = 15.0   # 实时跟踪超差保护阈值 (度)
 
 
-def build_adaptive_stream(qL_100: np.ndarray, qR_100: np.ndarray):
-    """对 100 Hz 双臂关节轨迹做平滑限速重采样 -> 50 Hz 流式轨迹，保证所有 14 轴速度 <= MAX_JOINT_VEL_DPS"""
+def build_adaptive_stream(
+    qL_100: np.ndarray,
+    qR_100: np.ndarray,
+    max_joint_vel_dps: float = MAX_JOINT_VEL_DPS,
+    max_speed_scale: float = MAX_SPEED_SCALE,
+    stream_hz: float = STREAM_HZ,
+    ramp_s: float = RAMP_S,
+):
+    """对 100 Hz 双臂关节轨迹做平滑限速重采样 -> 50 Hz 流式轨迹，保证所有 14 轴速度 <= max_joint_vel_dps。"""
     n = len(qL_100)
     dqL = np.max(np.abs(np.diff(qL_100, axis=0)), axis=1)
     dqR = np.max(np.abs(np.diff(qR_100, axis=0)), axis=1)
     dq = np.maximum(dqL, dqR)  # 每 100Hz 步的最大单轴位移 (deg)
 
     # 每步所需的最小物理时间 (s)
-    dts_raw = np.maximum(0.01 / MAX_SPEED_SCALE, dq / MAX_JOINT_VEL_DPS)
+    dts_raw = np.maximum(0.01 / max_speed_scale, dq / max_joint_vel_dps)
     # 用滑动窗口平滑 dt 曲线（消除加速度突变），窗口 25 帧 (0.25s 原始时间)
-    win = 25
-    kernel = np.ones(win) / win
-    dts_smooth = np.convolve(np.pad(dts_raw, (win // 2, win // 2), mode="edge"), kernel, mode="valid")
-    # 保证平滑后不突破限速
-    dts = np.maximum(dts_raw, dts_smooth)
+    win = min(25, len(dts_raw))
+    if win % 2 == 0 and win > 1:
+        win -= 1
+    if win >= 3:
+        kernel = np.ones(win) / win
+        dts_smooth = np.convolve(np.pad(dts_raw, (win // 2, win // 2), mode="edge"), kernel, mode="valid")
+        dts = np.maximum(dts_raw, dts_smooth)
+    else:
+        dts = dts_raw
 
     t_nonlin = np.zeros(n, dtype=float)
     t_nonlin[1:] = np.cumsum(dts)
     T_core = t_nonlin[-1]
 
     # 叠加起止余弦斜坡（使起止速度严格从 0 起步并平滑归 0）
-    T_total = T_core + RAMP_S
-    n_steps = int(round(T_total * STREAM_HZ)) + 1
+    T_total = T_core + ramp_s
+    n_steps = int(round(T_total * stream_hz)) + 1
     t_real = np.linspace(0.0, T_total, n_steps)
 
     v = np.ones_like(t_real)
-    mask_in = t_real < RAMP_S
-    v[mask_in] = 0.5 * (1.0 - np.cos(math.pi * t_real[mask_in] / RAMP_S))
-    mask_out = t_real > (T_total - RAMP_S)
-    v[mask_out] = 0.5 * (1.0 - np.cos(math.pi * (T_total - t_real[mask_out]) / RAMP_S))
+    mask_in = t_real < ramp_s
+    v[mask_in] = 0.5 * (1.0 - np.cos(math.pi * t_real[mask_in] / ramp_s))
+    mask_out = t_real > (T_total - ramp_s)
+    v[mask_out] = 0.5 * (1.0 - np.cos(math.pi * (T_total - t_real[mask_out]) / ramp_s))
 
     s = np.zeros_like(t_real)
     s[1:] = np.cumsum(0.5 * (v[:-1] + v[1:]) * np.diff(t_real))
@@ -82,7 +94,7 @@ def build_adaptive_stream(qL_100: np.ndarray, qR_100: np.ndarray):
     return qL_out, qR_out
 
 
-def move_and_wait(robot: Marvin_Robot, dcss: DCSS, target_a: list, target_b: list, label: str, timeout_s: float = 45.0):
+def move_and_wait(robot, dcss, target_a: list, target_b: list, label: str, timeout_s: float = 45.0):
     robot.clear_set()
     robot.set_joint_cmd_pose(arm="A", joints=target_a)
     robot.set_joint_cmd_pose(arm="B", joints=target_b)
@@ -109,37 +121,80 @@ def move_and_wait(robot: Marvin_Robot, dcss: DCSS, target_a: list, target_b: lis
         eb = max(abs(p - t) for p, t in zip(pos_b, target_b))
         if step % 10 == 0:
             print(f"      [{time.time()-t0:4.1f}s] 距 {label} 最大偏差 A={ea:.2f}°, B={eb:.2f}°")
-        if ea < 0.2 and eb < 0.2 and data["outputs"][0]["low_speed_flag"] == b"\x01" and data["outputs"][1]["low_speed_flag"] == b"\x01":
+        if (
+            ea < 0.2
+            and eb < 0.2
+            and data["outputs"][0]["low_speed_flag"] == b"\x01"
+            and data["outputs"][1]["low_speed_flag"] == b"\x01"
+        ):
             print(f"   ✓ 已到位 {label}（用时 {time.time()-t0:.1f}s）")
             return
     raise RuntimeError(f"移动至 {label} 超时 ({timeout_s}s)")
 
 
-def main():
-    if not os.path.exists(NPZ_PATH):
-        raise SystemExit(f"找不到已校验轨迹文件: {NPZ_PATH}")
+def parse_args():
+    parser = argparse.ArgumentParser(description="Marvin Pro 完整双臂长轨迹实机跟踪测试脚本")
+    parser.add_argument("--ip", default=None, help="机械臂控制器 IP（默认读 MARVIN_ROBOT_IP 或 6.6.7.190）")
+    parser.add_argument("--npz", default=None, help="已校验轨迹缓存 .npz 路径")
+    parser.add_argument("--log", default=os.path.join(PROJECT_ROOT, "long_tracking_test_log.csv"), help="跟踪日志输出路径")
+    parser.add_argument("--sdk-root", default=None, help="TJ_FX_ROBOT_CONTRL_SDK 根目录")
+    parser.add_argument("--approach-vel-acc", type=int, default=APPROACH_VEL_ACC, help="过渡阶段速度/加速度百分比 (默认 5)")
+    parser.add_argument("--stream-vel-acc", type=int, default=STREAM_VEL_ACC, help="流式跟踪阶段速度/加速度百分比 (默认 15)")
+    parser.add_argument("--max-joint-vel", type=float, default=MAX_JOINT_VEL_DPS, help="轨迹严格单轴限速 (°/s，默认 15.0)")
+    parser.add_argument("--max-speed-scale", type=float, default=MAX_SPEED_SCALE, help="轨迹局部最大倍率 (默认 0.35)")
+    parser.add_argument("--stream-hz", type=float, default=STREAM_HZ, help="流式下发频率 (Hz，默认 50.0)")
+    parser.add_argument("--ramp-s", type=float, default=RAMP_S, help="起止平滑加减速时长 (s，默认 1.5)")
+    parser.add_argument("--max-err", type=float, default=MAX_TRACK_ERR_DEG, help="实时跟踪超差保护阈值 (度，默认 15.0)")
+    parser.add_argument("--dry-run", action="store_true", help="仅做 .npz 零碰撞校验与自适应限速重采样预检，不连接实机")
+    return parser.parse_args()
 
-    cached = np.load(NPZ_PATH)
+
+def main():
+    args = parse_args()
+    sdk_root = resolve_sdk_root(args.sdk_root)
+    robot_ip = args.ip or resolve_default_robot_ip()
+    npz_path = os.path.abspath(os.path.expanduser(args.npz)) if args.npz else resolve_default_npz_path()
+    log_path = os.path.abspath(os.path.expanduser(args.log))
+
+    if not os.path.exists(npz_path):
+        raise SystemExit(
+            f"找不到已校验轨迹文件: {npz_path}\n"
+            "请先运行 `python3 sim_long_trajectory.py --recompute --no-view` 生成零碰撞缓存文件。"
+        )
+
+    cached = np.load(npz_path)
     qL_100 = cached["qL_deg"]
     qR_100 = cached["qR_deg"]
     col_cnt = int(cached["collision_count"])
     if col_cnt != 0:
         raise SystemExit(f"轨迹存在仿真碰撞 ({col_cnt})，拒绝上机")
 
-    print(f"1. 加载已校验轨迹 ({len(qL_100)} 帧, 仿真碰撞={col_cnt}) 并生成 50 Hz 限速平滑轨迹...")
-    qL_stream, qR_stream = build_adaptive_stream(qL_100, qR_100)
-    max_vL = np.max(np.abs(np.diff(qL_stream, axis=0))) * STREAM_HZ
-    max_vR = np.max(np.abs(np.diff(qR_stream, axis=0))) * STREAM_HZ
-    dur_s = len(qL_stream) / STREAM_HZ
-    print(f"   流式轨迹共 {len(qL_stream)} 步 ({dur_s:.1f}s @ {STREAM_HZ:.0f}Hz)")
+    print(f"1. 加载已校验轨迹 ({len(qL_100)} 帧, 仿真碰撞={col_cnt}) 并生成 {args.stream_hz:.0f} Hz 限速平滑轨迹...")
+    qL_stream, qR_stream = build_adaptive_stream(
+        qL_100,
+        qR_100,
+        max_joint_vel_dps=args.max_joint_vel,
+        max_speed_scale=args.max_speed_scale,
+        stream_hz=args.stream_hz,
+        ramp_s=args.ramp_s,
+    )
+    max_vL = np.max(np.abs(np.diff(qL_stream, axis=0))) * args.stream_hz
+    max_vR = np.max(np.abs(np.diff(qR_stream, axis=0))) * args.stream_hz
+    dur_s = len(qL_stream) / args.stream_hz
+    print(f"   流式轨迹共 {len(qL_stream)} 步 ({dur_s:.1f}s @ {args.stream_hz:.0f}Hz)")
     print(f"   实测峰值关节速度: A={max_vL:.2f}°/s, B={max_vR:.2f}°/s")
     if max_vL > 20.0 or max_vR > 20.0:
-        raise SystemExit(f"流式峰值速度超限 (>20°/s)，中止")
+        raise SystemExit("流式峰值速度超限 (>20°/s)，中止")
 
+    if args.dry_run:
+        print(f"   [--dry-run] 预检通过！轨迹起点 A={np.round(qL_stream[0], 3).tolist()}, B={np.round(qR_stream[0], 3).tolist()}")
+        return
+
+    Marvin_Robot, DCSS = import_marvin_robot(sdk_root)
     robot = Marvin_Robot()
     dcss = DCSS()
-    if not robot.connect(ROBOT_IP):
-        raise SystemExit(f"连接 {ROBOT_IP} 失败")
+    if not robot.connect(robot_ip):
+        raise SystemExit(f"连接 {robot_ip} 失败")
 
     enabled = False
     try:
@@ -171,10 +226,10 @@ def main():
                 robot.get_servo_error_code(arm, lang="CN")
                 raise SystemExit(f"{name} 清错后仍有错误: state={st['cur_state']}, err={st['err_code']}")
 
-        # 4. 极低速 (5%) 切位置模式并经安全过渡点移动到轨迹起点
+        # 4. 极低速切位置模式并经安全过渡点移动到轨迹起点
         robot.clear_set()
-        robot.set_vel_acc(arm="A", velRatio=APPROACH_VEL_ACC, AccRatio=APPROACH_VEL_ACC)
-        robot.set_vel_acc(arm="B", velRatio=APPROACH_VEL_ACC, AccRatio=APPROACH_VEL_ACC)
+        robot.set_vel_acc(arm="A", velRatio=args.approach_vel_acc, AccRatio=args.approach_vel_acc)
+        robot.set_vel_acc(arm="B", velRatio=args.approach_vel_acc, AccRatio=args.approach_vel_acc)
         robot.send_cmd()
         time.sleep(0.2)
 
@@ -191,20 +246,20 @@ def main():
             if st["cur_state"] != 1 or st["err_code"] != 0:
                 raise SystemExit(f"{name} 进入位置模式失败: state={st['cur_state']}, err={st['err_code']}")
 
-        print(f"2. 极低速 ({APPROACH_VEL_ACC}%) 安全过渡至轨迹起点...")
+        print(f"2. 极低速 ({args.approach_vel_acc}%) 安全过渡至轨迹起点...")
         move_and_wait(robot, dcss, SAFE_MID_A, SAFE_MID_B, "安全过渡点")
         move_and_wait(robot, dcss, qL_stream[0].tolist(), qR_stream[0].tolist(), "长轨迹起点")
         time.sleep(0.5)
 
-        # 5. 切至 15% 速度上限并开始 50 Hz 同步流式跟踪
+        # 5. 切至跟踪速度上限并开始 50 Hz 同步流式跟踪
         robot.clear_set()
-        robot.set_vel_acc(arm="A", velRatio=STREAM_VEL_ACC, AccRatio=STREAM_VEL_ACC)
-        robot.set_vel_acc(arm="B", velRatio=STREAM_VEL_ACC, AccRatio=STREAM_VEL_ACC)
+        robot.set_vel_acc(arm="A", velRatio=args.stream_vel_acc, AccRatio=args.stream_vel_acc)
+        robot.set_vel_acc(arm="B", velRatio=args.stream_vel_acc, AccRatio=args.stream_vel_acc)
         robot.send_cmd()
         time.sleep(0.2)
 
-        print(f"3. 开始完整长轨迹双臂实机跟踪（共 {len(qL_stream)} 步, 约 {dur_s:.1f}s, 限速 {MAX_JOINT_VEL_DPS:.0f}°/s）...")
-        dt = 1.0 / STREAM_HZ
+        print(f"3. 开始完整长轨迹双臂实机跟踪（共 {len(qL_stream)} 步, 约 {dur_s:.1f}s, 限速 {args.max_joint_vel:.0f}°/s）...")
+        dt = 1.0 / args.stream_hz
         t_start = time.perf_counter()
         log_rows = []
         aborted = False
@@ -239,7 +294,7 @@ def main():
                 aborted = True
                 break
 
-            if max(err_a) > MAX_TRACK_ERR_DEG or max(err_b) > MAX_TRACK_ERR_DEG:
+            if max(err_a) > args.max_err or max(err_b) > args.max_err:
                 print(
                     f"[跟踪超差中止 @ step {k}/{len(qL_stream)}, t={elapsed:.2f}s] "
                     f"max_err A={max(err_a):.2f}°, B={max(err_b):.2f}°"
@@ -264,28 +319,7 @@ def main():
         final_a = [round(float(x), 3) for x in data["outputs"][0]["fb_joint_pos"]]
         final_b = [round(float(x), 3) for x in data["outputs"][1]["fb_joint_pos"]]
 
-        with open(LOG_PATH, "w", newline="") as f:
-            w = csv.writer(f)
-            header = (
-                ["t_s"]
-                + [f"cmd_a_{j}" for j in range(1, 8)]
-                + [f"fb_a_{j}" for j in range(1, 8)]
-                + [f"cmd_b_{j}" for j in range(1, 8)]
-                + [f"fb_b_{j}" for j in range(1, 8)]
-            )
-            w.writerow(header)
-            w.writerows(log_rows)
-
-        arr = np.array(log_rows, dtype=float)
-        ea = arr[:, 1:8] - arr[:, 8:15]
-        eb = arr[:, 15:22] - arr[:, 22:29]
-        print("4. 完整长轨迹实机跟踪统计:")
-        print(f"   状态: {'中途异常中止' if aborted else '完整执行完成'} ({len(log_rows)}/{len(qL_stream)} 步)")
-        print(f"   A 臂关节跟踪: RMSE={np.sqrt(np.mean(ea**2)):.3f}°, MAX={np.max(np.abs(ea)):.3f}°")
-        print(f"   B 臂关节跟踪: RMSE={np.sqrt(np.mean(eb**2)):.3f}°, MAX={np.max(np.abs(eb)):.3f}°")
-        print(f"   最终位置 A={final_a}")
-        print(f"   最终位置 B={final_b}")
-        print(f"   完整日志已保存至: {LOG_PATH}")
+        save_and_summarize_log(log_path, log_rows, len(qL_stream), aborted, final_a, final_b, "4. 完整长轨迹实机跟踪统计")
     finally:
         if enabled:
             robot.clear_set()
